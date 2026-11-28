@@ -172,8 +172,8 @@ enum { K_PLAYER, K_TANK, K_HEAVY, K_UFO };
 struct KindInfo { int16_t speed, turn, pref, minr, fire, tol; uint8_t hp, scale8, radius, col; uint16_t pts; };
 static const KindInfo KINDS[4] = {
     {  0,   0,   0,   0,  0,    0, 3, 8, 22, C_CYAN,  0 },
-    { 56, 300, 520, 260, 96,  900, 1, 8, 22, C_RED,  100 },
-    { 40, 200, 600, 300, 80,  800, 3, 11, 28, C_SUNO, 250 },
+    { 42, 300, 520, 260, 96,  900, 1, 8, 22, C_RED,  100 },     // tank speeds 25% down (Nov 27):
+    { 30, 200, 600, 300, 80,  800, 3, 11, 28, C_SUNO, 250 },     // "not a racing game"
     { 120, 900, 0, 0, 0, 0, 1, 8, 24, C_WHITE, 500 },
 };
 
@@ -230,7 +230,7 @@ static const uint16_t UP_COST[U_COUNT][3] = {
 
 static int8_t hpMax() { return (int8_t)(3 + upl[U_ARMOR]); }
 static uint8_t reload() { static const uint8_t R[4] = { 15, 11, 8, 6 }; uint8_t r = R[upl[U_CANNON]]; return rapidT ? (uint8_t)(r / 2) : r; }
-static int16_t topSpeed() { return (int16_t)(96 + 16 * upl[U_TREADS]); }
+static int16_t topSpeed() { return (int16_t)(72 + 12 * upl[U_TREADS]); }   // was 96 + 16: 25% slower
 
 // ------------------------------------------------------------------ camera
 struct CV { int32_t x, y, z; };
@@ -787,14 +787,14 @@ static void playerUpdate(bool control) {
 #endif
     Tank &p = tk[0];
     bool air = p.y > groundAt(p.x, p.z);
-    uint8_t acc = air ? 4 : 8;
+    uint8_t acc = air ? 3 : 6;
     if (control && chgame.pressed(LEFT_BUTTON)) p.turnv = (int16_t)vmax(p.turnv - 60, -440);
     else if (control && chgame.pressed(RIGHT_BUTTON)) p.turnv = (int16_t)vmin(p.turnv + 60, 440);
     else if (p.turnv > 0) p.turnv = (int16_t)vmax(p.turnv - 90, 0);
     else p.turnv = (int16_t)vmin(p.turnv + 90, 0);
     p.yaw = (uint16_t)(p.yaw + p.turnv);
     if (control && chgame.pressed(UP_BUTTON)) p.speed = (int16_t)vmin(p.speed + acc, topSpeed());
-    else if (control && chgame.pressed(DOWN_BUTTON)) p.speed = (int16_t)vmax(p.speed - acc, -48);
+    else if (control && chgame.pressed(DOWN_BUTTON)) p.speed = (int16_t)vmax(p.speed - acc, -36);
     else if (!air) {
         if (p.speed > 0) p.speed = (int16_t)vmax(p.speed - 6, 0);
         else p.speed = (int16_t)vmin(p.speed + 6, 0);
@@ -852,13 +852,13 @@ static void playerUpdate(bool control) {
 // is hit (the victim decides). Remote tanks are drawn from dead reckoning,
 // eased toward each new STATE. No bots, no pickups, no shop: first to 5 kills.
 struct Peer {
-    uint8_t id, ready, slot, kills, seq, gotState, hitShot, hitArmor;
+    uint8_t id, ready, slot, kills, seq, gotState, hitShot, hitArmor, lost;
     uint16_t nonce, seen, at;           // seen/at: frame numbers
     wpos px, pz; int16_t py, vx, vz; uint16_t pyaw;   // last STATE and its velocity per frame
 };
 static Peer peers[net::MAXPLAYERS - 1];
 static uint8_t nPeers, myId, myKills, mySeq, killsToWin = 5, linkStage, winner;
-static uint16_t myNonce, respawnT, startResendT, aloneT;
+static uint16_t myNonce, respawnT, startResendT, aloneT, nextStateF, nextHelloF;
 static bool myReady, quitAsk;
 static uint8_t matchIds[net::MAXPLAYERS], matchN;
 static net::Hit pendingHit; static uint8_t pendingHitT;
@@ -927,12 +927,13 @@ static void beginMatch(const net::Start &st) {
         bool in = false;
         for (uint8_t k = 0; k < matchN; k++) if (matchIds[k] == q.id) in = true;
         if (!in) { dropPeer(i); continue; }
-        q.slot = (uint8_t)(i + 1); q.kills = 0; q.gotState = 0; q.hitShot = 0xFF;
+        q.slot = (uint8_t)(i + 1); q.kills = 0; q.gotState = 0; q.hitShot = 0xFF; q.lost = 0;
         Tank &t = tk[q.slot];
         t.kind = K_TANK; t.mode = PCOL[placeOf(q.id)]; t.hp = 3; t.alive = 0;
         i++;
     }
     fuelMax = 60; rapidT = shieldT = overT = 0; shieldHits = 0;
+    nextStateF = frame;
     myKills = 0; mySeq = 0; winner = 0xFF; respawnT = 0; quitAsk = false; pendingHitT = 0; aloneT = 0;
     msgT = 0; shakeT = 0;
     vsSpawn();
@@ -1004,7 +1005,11 @@ static void netReceive() {
             net::State m; memcpy(&m, f.data, sizeof(m));
             Peer *q = peerById(m.id);
             if (!q || !q->slot) break;
-            if (q->gotState && (int8_t)(m.seq - q->seq) <= 0) break;          // old news
+            // Old news, but only judged against a recent packet: seq is 8 bits at
+            // 10 Hz, so after a 13-25 s silence a newer seq looks older and every
+            // packet would be thrown away until it wrapped round again.
+            if (q->gotState && (uint16_t)(frame - q->seen) < 30 && (int8_t)(m.seq - q->seq) <= 0) break;
+            if (q->lost) { q->lost = 0; say("LINK BACK", C_GREEN, 30); NETLOG("NET back f%d: me %d hears %d\n", frame, myId, m.id); }
             Tank &t = tk[q->slot];
             uint16_t dt = q->gotState ? (uint16_t)(frame - q->at) : 0;
             if (dt && dt < 30) {
@@ -1081,7 +1086,10 @@ static void linkUpdate() {
     }
     if (chgame.justPressed(A_BUTTON)) { myReady = !myReady; sendHello(); audio::sfx(SFX_MOVE); }
     if (chgame.justPressed(B_BUTTON)) { sendBye(); state = ST_TITLE; stateT = 0; return; }
-    if ((frame % 15) == (myId % 15)) sendHello();
+    if ((int16_t)(frame - nextHelloF) >= 0) {                // ~2 Hz, random gap for the same reason as STATE
+        nextHelloF = (uint16_t)(frame + 12 + rnd() % 7);
+        sendHello();
+    }
     for (uint8_t i = 0; i < nPeers;)                         // forget anyone silent for 3 s
         if ((uint16_t)(frame - peers[i].seen) > 90) dropPeer(i); else i++;
     // The lowest id starts the match once everyone (2+) is ready.
@@ -1097,9 +1105,17 @@ static void linkUpdate() {
     startResendT = 60;                                       // keep repeating it for 2 s
 }
 
-// My tank, ~10 times a second, slotted by id so players' packets collide less.
+// My tank, ~10 times a second: every 2, 3 or 4 frames at random.
+//
+// Why random: the radios don't listen before talking, and a module can't hear
+// while it transmits. The old fixed every-3rd-frame slot kept two handhelds'
+// packets at the same offset from each other, and their clocks drift apart
+// only slowly, so once their send times lined up they talked over each other
+// for many seconds in a row ("LINK LOST", sometimes for minutes). A random
+// gap makes each collision a one-off instead (~1 packet in 10 at 2 players).
 static void sendState() {
-    if (!net::stateSlot(frame, myId)) return;
+    if ((int16_t)(frame - nextStateF) < 0) return;
+    nextStateF = (uint16_t)(frame + 2 + rnd() % 3);
     const Tank &p = tk[0];
     net::State m = { myId, ++mySeq, p.x, p.z, p.y, p.yaw,
                      (uint8_t)((p.alive ? 0 : net::F_DEAD) | (p.y > 0 ? net::F_JUMP : 0)),
@@ -1138,7 +1154,8 @@ static void vsUpdate() {
         uint16_t age = (uint16_t)(frame - q.at);
         if (q.gotState && (uint16_t)(frame - q.seen) > 60) {        // 2 s of silence
             if (t.alive) say("LINK LOST", C_RED, 45);
-            t.alive = 0;
+            if (!q.lost) NETLOG("NET lost f%d: me %d lost %d\n", frame, myId, q.id);
+            t.alive = 0; q.lost = 1;
             continue;
         }
         if (!t.alive) continue;

@@ -46,13 +46,24 @@ enum Status : uint8_t {
 struct Frame {
     uint8_t type;
     uint8_t len;
+    int16_t rssi;       // dBm of the radio packet it came in, 0 = unknown (Config.rssiByte off)
     uint8_t data[MAX_PAYLOAD];
+};
+
+// Radio settings beyond the game's defaults; LinkTest uses these.
+struct Config {
+    Power power;
+    bool lbt;           // module listens before talking (REG3 bit 4)
+    bool rssiByte;      // module appends an RSSI byte to every received packet (REG3 bit 7)
+    bool noise;         // allow ambient-noise reads with queryNoise() (REG1 bit 5)
 };
 
 // Configures the radio (2.4k -> 62.5k air rate, channel, power) and returns
 // READY when it can be used. Blocks for about 1.5 s; call it from a
-// "searching for link" screen, not mid-game.
+// "searching for link" screen, not mid-game. Safe to call again to re-init:
+// the rings, parser and counters start over.
 Status begin(Power power = P10DBM);
+Status begin(const Config &cfg);
 Status status();
 
 // Queues one frame for sending. Returns false if the payload is too long or
@@ -64,11 +75,28 @@ bool recv(Frame &out);
 
 // True while the module is busy transmitting or rebooting (AUX low).
 bool busy();
+// True when every queued byte has left the UART.
+bool txIdle();
 
-// Counters for a debug/link screen.
-uint16_t txFrames();
-uint16_t rxFrames();
-uint16_t rxBadCrc();
+// Ambient-noise read (needs Config.noise). queryNoise() sends the request;
+// the reply is picked out of the receive stream by recv(), so keep calling
+// recv(). noise() returns true once, when a fresh reading has arrived.
+void queryNoise();
+bool noise(int16_t &floorDbm, int16_t &lastPacketDbm);
+
+// Counters for a debug/link screen. Reset by begin().
+struct Stats {
+    uint32_t rxBytes;       // bytes from the module, any kind
+    uint16_t txFrames;      // frames queued
+    uint16_t txFull;        // frames refused: transmit buffer full
+    uint16_t rxFrames;      // good frames
+    uint16_t rxBadCrc;      // frames that failed the CRC (collisions, noise)
+    uint16_t uartOverrun;   // byte lost before the interrupt read it
+    uint16_t uartNoise;     // UART noise flag
+    uint16_t uartFraming;   // UART framing error (baud mismatch, glitches)
+    uint16_t rxRingFull;    // byte lost: the game didn't call recv() often enough
+};
+const Stats &stats();
 
 // Raw config reply from begin(), for showing on screen when it fails.
 const uint8_t *cfgReply(uint8_t &len);
@@ -76,5 +104,7 @@ const uint8_t *cfgReply(uint8_t &len);
 // Something different on every handheld, for picking player ids: the chip's
 // 96-bit unique id mixed with the microsecond clock.
 uint32_t entropy();
+// The chip's unique id alone: the same on every boot of one handheld.
+uint32_t chipId();
 
 }  // namespace lora

@@ -89,9 +89,9 @@ struct Bye {            // 1 byte
 
 #pragma pack(pop)
 
-// Send STATE on frames where (frame % 3) == (id % 3): 10 Hz at 30 fps, with
-// different players landing in different frames so their packets collide
-// less often (the module has no listen-before-talk enabled).
-inline bool stateSlot(uint32_t frame, uint8_t id) { return (frame % 3) == (uint32_t)(id % 3); }
+// STATE goes out every 2-4 frames at random (10 Hz on average at 30 fps) and
+// HELLO every 12-18 frames. A fixed schedule made two handhelds' packets
+// collide for seconds or minutes at a time, because their clocks drift apart
+// so slowly (see sendState() in Game.cpp, and LinkTest/ to measure it).
 
 }  // namespace net

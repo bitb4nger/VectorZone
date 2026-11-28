@@ -11,13 +11,27 @@ static volatile uint8_t rxRing[RX_SIZE];
 static volatile uint16_t rxHead = 0, rxTail = 0;
 static volatile uint8_t txRing[TX_SIZE];
 static volatile uint16_t txHead = 0, txTail = 0;
+static volatile uint32_t isrRxBytes = 0;
+static volatile uint16_t isrOre = 0, isrNe = 0, isrFe = 0, isrRingFull = 0;
 
 extern "C" void USART2_IRQHandler(void) __attribute__((interrupt));
 extern "C" void USART2_IRQHandler(void) {
-    if (USART_GetITStatus(USART2, USART_IT_RXNE) != RESET) {
+    // RXNEIE also raises this interrupt on an overrun. Reading the status and
+    // then the data register clears RXNE, ORE, NE and FE together, so handle
+    // all of them here: an overrun left pending would re-enter forever.
+    bool rxne = USART_GetFlagStatus(USART2, USART_FLAG_RXNE) != RESET;
+    bool ore = USART_GetFlagStatus(USART2, USART_FLAG_ORE) != RESET;
+    if (rxne || ore) {
+        if (ore) isrOre++;
+        if (USART_GetFlagStatus(USART2, USART_FLAG_NE) != RESET) isrNe++;
+        if (USART_GetFlagStatus(USART2, USART_FLAG_FE) != RESET) isrFe++;
         uint8_t c = (uint8_t)USART_ReceiveData(USART2);
-        uint16_t next = (rxHead + 1) & (RX_SIZE - 1);
-        if (next != rxTail) { rxRing[rxHead] = c; rxHead = next; }
+        if (rxne) {
+            isrRxBytes++;
+            uint16_t next = (rxHead + 1) & (RX_SIZE - 1);
+            if (next != rxTail) { rxRing[rxHead] = c; rxHead = next; }
+            else isrRingFull++;
+        }
     }
     if (USART_GetITStatus(USART2, USART_IT_TXE) != RESET) {
         if (txHead != txTail) {
@@ -39,6 +53,9 @@ static const uint8_t REG0_GAME = 0x67;
 static const uint8_t REG3_GAME = 0x03;
 
 static void uartBegin(uint32_t baud) {
+    NVIC_DisableIRQ(USART2_IRQn);            // begin() may run again: start clean
+    rxHead = rxTail = 0;
+    txHead = txTail = 0;
     RCC_APB2PeriphClockCmd(RCC_APB2Periph_GPIOA, ENABLE);
     RCC_APB1PeriphClockCmd(RCC_APB1Periph_USART2, ENABLE);
 
@@ -109,6 +126,7 @@ static void pinsInit() {
 }
 
 bool busy() { return digitalRead(PA0) == LOW; }
+bool txIdle() { return txHead == txTail && USART_GetFlagStatus(USART2, USART_FLAG_TC) != RESET; }
 
 static void waitIdle(uint16_t ms) {
     uint32_t t = millis();
@@ -127,6 +145,7 @@ static void setMode(bool config) {
 static uint8_t cfgBuf[11];
 static uint8_t cfgLen = 0;
 static Status st = OFF;
+static bool rssiOn = false;
 
 const uint8_t *cfgReply(uint8_t &len) { len = cfgLen; return cfgBuf; }
 
@@ -145,13 +164,27 @@ static bool regCommand(const uint8_t *cmd, uint8_t len, uint8_t replyLen) {
     return cfgLen == replyLen && cfgBuf[0] == 0xC1;
 }
 
+static void resetCounters();
+
 Status begin(Power power) {
+    Config c = { power, false, false, false };
+    return begin(c);
+}
+
+Status begin(const Config &cfg) {
+    st = OFF;
+    resetCounters();
+    rssiOn = false;
     pinsInit();
     uartBegin(9600);                         // config mode is always 9600 8N1
     delay(100);
     waitIdle(1000);
 
-    const uint8_t want[6] = {0x00, 0x00, REG0_GAME, (uint8_t)power, CHANNEL, REG3_GAME};
+    // REG1: sub-packet 200 bytes, ambient-noise reads (bit 5), power.
+    // REG3: RSSI byte (bit 7), LBT (bit 4), plus the game's transparent mode.
+    const uint8_t reg1 = (uint8_t)(cfg.power | (cfg.noise ? 0x20 : 0x00));
+    const uint8_t reg3 = (uint8_t)(REG3_GAME | (cfg.rssiByte ? 0x80 : 0x00) | (cfg.lbt ? 0x10 : 0x00));
+    const uint8_t want[6] = {0x00, 0x00, REG0_GAME, reg1, CHANNEL, reg3};
 
     setMode(true);
     const uint8_t rd[] = {0xC1, 0x00, 0x06};
@@ -182,16 +215,19 @@ Status begin(Power power) {
     txDrain();
     delay(100);
     rxFlush();
+    resetCounters();
+    rssiOn = cfg.rssiByte;
     st = READY;
     return st;
 }
 
 Status status() { return st; }
 
-uint32_t entropy() {
+uint32_t chipId() {
     const volatile uint32_t *uid = (const volatile uint32_t *)0x1FFFF7E8;   // ESIG unique id
-    return (uid[0] ^ (uid[1] * 2654435761u) ^ (uid[2] * 40503u)) ^ micros();
+    return uid[0] ^ (uid[1] * 2654435761u) ^ (uid[2] * 40503u);
 }
+uint32_t entropy() { return chipId() ^ micros(); }
 
 // ------------------------------------------------------------ framing
 static const uint8_t SYNC = 0xA5;
@@ -202,14 +238,53 @@ static uint8_t crc8(uint8_t crc, uint8_t b) {   // CRC-8/ATM, poly 0x07
     return crc;
 }
 
-static uint16_t nTx = 0, nRx = 0, nBad = 0;
-uint16_t txFrames() { return nTx; }
-uint16_t rxFrames() { return nRx; }
-uint16_t rxBadCrc() { return nBad; }
+static Stats sts;
+static uint8_t pState = 0, pLen = 0, pType = 0, pPos = 0, pCrc = 0;
+static uint8_t pData[MAX_PAYLOAD];
+static uint8_t qState = 0, qNoise = 0;      // ambient-noise reply matcher
+static bool qFresh = false;
+static uint32_t qAt = 0;
+static int16_t qFloor = 0, qLast = 0;
+
+static void resetCounters() {
+    memset(&sts, 0, sizeof(sts));
+    noInterrupts();
+    isrRxBytes = 0; isrOre = isrNe = isrFe = isrRingFull = 0;
+    interrupts();
+    pState = 0; qState = 0; qFresh = false; qAt = 0;
+}
+
+const Stats &stats() {
+    sts.rxBytes = isrRxBytes;
+    sts.uartOverrun = isrOre; sts.uartNoise = isrNe; sts.uartFraming = isrFe;
+    sts.rxRingFull = isrRingFull;
+    return sts;
+}
+
+static int16_t rssiDbm(uint8_t raw) { return (int16_t)raw - 256; }   // E220: dBm = -(256 - value)
+
+void queryNoise() {
+    if (st != READY || qAt) return;
+    // C0 C1 C2 C3 + start 00 + length 02: ambient noise, last packet's RSSI.
+    // The module answers C1 00 02 noise last, mixed into the receive stream.
+    static const uint8_t q[6] = {0xC0, 0xC1, 0xC2, 0xC3, 0x00, 0x02};
+    if (txFree() < sizeof(q)) return;
+    txPush(q, sizeof(q));
+    qState = 0;
+    qAt = millis() | 1;
+}
+
+bool noise(int16_t &floorDbm, int16_t &lastPacketDbm) {
+    if (qAt && millis() - qAt > 300) { qAt = 0; qState = 0; }   // no answer
+    if (!qFresh) return false;
+    qFresh = false;
+    floorDbm = qFloor; lastPacketDbm = qLast;
+    return true;
+}
 
 bool send(uint8_t type, const void *payload, uint8_t len) {
     if (st != READY || len > MAX_PAYLOAD) return false;
-    if (txFree() < (uint16_t)len + 4) return false;
+    if (txFree() < (uint16_t)len + 4) { sts.txFull++; return false; }
     uint8_t buf[MAX_PAYLOAD + 4];
     buf[0] = SYNC;
     buf[1] = len;
@@ -219,18 +294,30 @@ bool send(uint8_t type, const void *payload, uint8_t len) {
     for (uint8_t i = 1; i < len + 3; i++) c = crc8(c, buf[i]);
     buf[len + 3] = c;
     txPush(buf, len + 4);
-    nTx++;
+    sts.txFrames++;
     return true;
 }
 
 // Parser state survives between calls: frames can straddle radio packets.
-static uint8_t pState = 0, pLen = 0, pType = 0, pPos = 0, pCrc = 0;
-static uint8_t pData[MAX_PAYLOAD];
-
+// With Config.rssiByte the module adds one RSSI byte after each radio
+// packet; LinkTest sends one frame per packet, so it follows the CRC.
 bool recv(Frame &out) {
     int c;
     while ((c = rxRead()) >= 0) {
         uint8_t b = (uint8_t)c;
+        if (qAt && pState == 0) {                     // waiting on a noise reply: C1 00 02 n l
+            static const uint8_t HDR[3] = {0xC1, 0x00, 0x02};
+            if (qState < 3) {
+                if (b == HDR[qState]) { qState++; continue; }
+                qState = (b == HDR[0]) ? 1 : 0;
+                if (qState) continue;
+            } else if (qState == 3) { qNoise = b; qState = 4; continue; }
+            else {
+                qFloor = rssiDbm(qNoise); qLast = rssiDbm(b);
+                qFresh = true; qAt = 0; qState = 0;
+                continue;
+            }
+        }
         switch (pState) {
             case 0:                                   // hunt for sync
                 if (b == SYNC) pState = 1;
@@ -252,13 +339,22 @@ bool recv(Frame &out) {
                 if (b == pCrc) {
                     out.type = pType;
                     out.len = pLen;
+                    out.rssi = 0;
                     memcpy(out.data, pData, pLen);
-                    nRx++;
+                    sts.rxFrames++;
+                    if (rssiOn) { pState = 5; break; }   // deliver once the RSSI byte is in
                     return true;
                 }
-                nBad++;
+                sts.rxBadCrc++;
                 if (b == SYNC) pState = 1;
                 break;
+            case 5:                                   // RSSI byte after the packet
+                pState = 0;
+                out.type = pType;
+                out.len = pLen;
+                out.rssi = rssiDbm(b);
+                memcpy(out.data, pData, pLen);
+                return true;
         }
     }
     return false;

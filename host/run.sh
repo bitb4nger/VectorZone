@@ -4,6 +4,6 @@
 # (see the README).
 set -e
 D=$(cd "$(dirname "$0")" && pwd)
-g++ -O2 -DVZ_HOST -I "$D" -o "$D/sim" "$D/../../Game.cpp" "$D/shim.cpp" "$D/link_host.cpp"
+g++ -O2 -DVZ_HOST -I "$D" -o "$D/sim" "$D/../Game.cpp" "$D/shim.cpp" "$D/link_host.cpp"
 mkdir -p "$2"
 "$D/sim" "$@"

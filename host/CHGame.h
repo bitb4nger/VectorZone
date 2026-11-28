@@ -32,6 +32,8 @@ public:
 };
 extern CHGame chgame;
 
+uint32_t millis();   // wall-clock ms, for LinkTest
+
 void gfx_begin(uint8_t, uint8_t);
 void gfx_wait();
 void gfx_flushAsync();

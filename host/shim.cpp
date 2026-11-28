@@ -13,6 +13,10 @@ void gameSetup();
 void gameLoop();
 
 CHGame chgame;
+uint32_t millis() {
+    static auto t0 = std::chrono::steady_clock::now();
+    return (uint32_t)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+}
 static uint8_t fb[128][128];
 static uint16_t palBase[16];
 static int flashIdx = -1, flashFrames = 0;
