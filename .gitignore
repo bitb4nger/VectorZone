@@ -1,0 +1,7 @@
+# PC harness build output
+host/sim
+host/linktest
+out*/
+*.o
+__pycache__/
+.DS_Store
